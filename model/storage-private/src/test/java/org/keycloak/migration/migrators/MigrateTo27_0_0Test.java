@@ -38,18 +38,18 @@ public class MigrateTo27_0_0Test {
     private final MigrateTo27_0_0 migrator = new MigrateTo27_0_0();
 
     @Test
-    public void migrateDoesNotAccessPersistedRealms() {
+    public void migrateDoesNotAccessPersistedRealmsWhenDelegationIsDisabled() {
         migrator.migrate(null);
     }
 
     @Test
-    public void migrateRealmUpdatesBuiltinLoginThemes() {
+    public void migrateImportUpdatesBuiltinLoginThemes() {
         assertLoginThemeMigrated("keycloak.v2", "keycloak.v3");
         assertLoginThemeMigrated("rh-sso.v2", "keycloak.v3");
     }
 
     @Test
-    public void migrateRealmLeavesCustomLoginTheme() {
+    public void migrateImportLeavesCustomLoginTheme() {
         assertLoginThemeMigrated("my-custom-theme", "my-custom-theme");
     }
 
@@ -84,7 +84,7 @@ public class MigrateTo27_0_0Test {
 
     private void assertLoginThemeMigrated(String before, String after) {
         RealmModel realm = realmWithLoginTheme(before);
-        migrator.migrateRealm(null, realm);
+        migrator.migrateImport(null, realm, new RealmRepresentation(), false);
         assertThat(realm.getLoginTheme(), is(equalTo(after)));
     }
 

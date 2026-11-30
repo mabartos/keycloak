@@ -16,12 +16,16 @@
  */
 package org.keycloak.migration.migrators;
 
+import org.keycloak.common.Profile;
+import org.keycloak.migration.MigrationProvider;
 import org.keycloak.migration.ModelVersion;
+import org.keycloak.models.ClientScopeModel;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.RealmModel;
 import org.keycloak.representations.idm.RealmRepresentation;
 
 /**
+ * Adds the optional delegation chaining scope.
  * Migrates login themes from Login v1 (`keycloak`) and Login v2 (`keycloak.v2`)
  * to Login v3 / PatternFly 6 (`keycloak.v3`).
  */
@@ -31,6 +35,7 @@ public class MigrateTo27_0_0 extends RealmMigration {
 
     private static final String LOGIN_THEME_ATTRIBUTE = "login_theme";
     private static final String LOGIN_V3_THEME = "keycloak.v3";
+    private static final String CLIENT_DELEGATION_SCOPE = "delegation:client";
 
     @Override
     public ModelVersion getVersion() {
@@ -39,17 +44,36 @@ public class MigrateTo27_0_0 extends RealmMigration {
 
     @Override
     public void migrate(KeycloakSession session) {
-        // Liquibase migrates persisted themes; Java migration is only needed for imports.
+        if (Profile.isFeatureEnabled(Profile.Feature.TOKEN_EXCHANGE_DELEGATION)) {
+            super.migrate(session);
+        }
     }
 
     @Override
     public void migrateRealm(KeycloakSession session, RealmModel realm) {
-        updateLoginTheme(realm);
+        if (!Profile.isFeatureEnabled(Profile.Feature.TOKEN_EXCHANGE_DELEGATION)) {
+            return;
+        }
+
+        MigrationProvider migrationProvider = session.getProvider(MigrationProvider.class);
+        ClientScopeModel allowChaining = migrationProvider.addOIDCDelegationAllowChainingClientScope(realm);
+        if (realm.getDefaultClientScopesStream(false).noneMatch(scope -> scope.getId().equals(allowChaining.getId()))) {
+            realm.addDefaultClientScope(allowChaining, false);
+        }
+        realm.getClientsStream()
+                .filter(client -> {
+                    var optionalScopes = client.getClientScopes(false);
+                    return optionalScopes.containsKey(CLIENT_DELEGATION_SCOPE)
+                            && !optionalScopes.containsKey(allowChaining.getName());
+                })
+                .forEach(client -> client.addClientScope(allowChaining, false));
     }
 
     @Override
     public void migrateImport(KeycloakSession session, RealmModel realm, RealmRepresentation rep, boolean skipUserDependent) {
+        // Liquibase migrates persisted themes; Java theme migration is only needed for imports.
         updateLoginTheme(realm);
+        super.migrateImport(session, realm, rep, skipUserDependent);
     }
 
     private void updateLoginTheme(RealmModel realm) {

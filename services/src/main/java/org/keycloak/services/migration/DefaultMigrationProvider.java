@@ -139,6 +139,11 @@ public class DefaultMigrationProvider implements MigrationProvider {
     }
 
     @Override
+    public ClientScopeModel addOIDCDelegationAllowChainingClientScope(RealmModel realm) {
+        return getOIDCLoginProtocolFactory().addDelegationAllowChainingClientScope(realm);
+    }
+
+    @Override
     public ClientScopeModel addOIDCAdminApiClientScope(RealmModel realm) {
         return getOIDCLoginProtocolFactory().addAdminApiClientScope(realm);
     }

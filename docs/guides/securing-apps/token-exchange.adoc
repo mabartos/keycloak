@@ -664,9 +664,9 @@ NOTE: The executor runs on the token response of every grant type, but only acts
 
 A single delegation ends at the client the user consented to. An AI agent usually cannot stop there: it calls a tool server, which calls a downstream service, and each of them needs a token for Alice rather than one of its own.
 
-Chaining lets a client exchange a token it received by delegation and pass the delegation onward. Alice stays the subject at every step and each actor is recorded in the `act` claim, so the chain remains auditable end to end. The first hop is the ordinary exchange described above, driven by the `may_act` claim Alice consented to. From the second hop on there is no `may_act` claim left to consult, so the `delegate` permission of the next actor authorizes the request instead. Chaining is therefore client delegation only.
+Chaining lets a client exchange a token it received by delegation and pass the delegation onward. Alice stays the subject at every step and each actor is recorded in the `act` claim, so the chain remains auditable end to end. The first hop is the ordinary exchange described above, driven by the `may_act` claim Alice consented to. From the second hop on there is no `may_act` claim left to consult, so {project_name} checks Alice's chaining consent and the `delegate` permission of the next actor. Chaining is therefore client delegation only.
 
-Chaining is off by default and is enabled per client with the *client-delegation* client policy executor.
+Chaining is off by default. To request it, add the optional `delegation:allow-chaining` scope alongside `delegation:client:<client-id>` in the authorization request.
 
 ==== Setting up a chain
 
@@ -675,12 +675,8 @@ Alice signs in to `subject-app`, which delegates to `agent-app`, which passes th
 . Meet the <<_client-delegation,client delegation prerequisites>> for both `agent-app` and `mcp-app`: a confidential client with a service account and *Standard Token Exchange* enabled.
 . Grant the `delegate` permission over Alice to the service accounts of both, as described in <<_granting-delegation-permission,Granting delegation permission>>. Use one permission listing every actor in its policy rather than one permission each: admin permissions are UNANIMOUS, so a second `delegate` permission whose policy does not also match denies the first.
 . Switch *Full scope allowed* off on `agent-app` and add a client role of `mcp-app` that Alice holds to its *Client scopes* -> *Scope* tab. That scope mapping is what lets `agent-app` target `mcp-app`, and the `roles` client scope assigned by default is what turns it into an audience, see <<_targeting-the-next-hop,Targeting the next hop>>.
-. Under *Realm settings* -> *Client policies* -> *Profiles*, create a profile, add the *client-delegation* executor, and switch *Allow chaining* on.
-. Under *Policies*, create one policy with an *any-client* condition and attach the profile. Nothing further is needed as clients join the chain.
 
-Alice then signs in to `subject-app` with `scope=openid delegation:client:agent-app` and consents, exactly as for a single delegation.
-
-NOTE: *any-client* is safe here because the executor only acts on delegation exchanges, leaving ordinary clients untouched. The policy is matched against the client performing the exchange, so it has to cover every client that continues a chain, not the one that starts it, and a client it misses falls back to the default, where chaining is off. To cover only some clients, swap in a *client-roles* or *client-attributes* condition.
+Alice then signs in to `subject-app` with `scope=openid delegation:client:agent-app delegation:allow-chaining` and consents.
 
 ==== A two-hop example
 
@@ -728,7 +724,7 @@ curl -X POST .../realms/myrealm/protocol/openid-connect/token \
   -d audience=downstream-app
 ----
 
-There is no `may_act` claim this time, so the `delegate` permission of `mcp-app` authorizes the hop. The new actor is described at the outermost level and the previous one is nested below it, as https://datatracker.ietf.org/doc/html/rfc8693#section-4.1[RFC 8693 Section 4.1] requires:
+There is no `may_act` claim this time, so {project_name} checks Alice's chaining consent and the `delegate` permission of `mcp-app`. The new actor is described at the outermost level and the previous one is nested below it, as https://datatracker.ietf.org/doc/html/rfc8693#section-4.1[RFC 8693 Section 4.1] requires:
 
 [source,json]
 ----
@@ -768,7 +764,7 @@ The following apply to every delegated exchange, in addition to the usual token 
 |Check |Fails when
 |The caller is in the audience |The subject token does not name this client in `aud`, so the previous hop could not reach it. Fails with `access_denied`
 |The subject token carries one delegation claim |The subject token carries both a `may_act` and an `act` claim, which would leave it open how the hop is authorized
-|Chaining is allowed |The hop is not the first one and no matching client policy switched *Allow chaining* on, which is the default
+|Chaining is allowed |A later hop uses a token issued without chaining consent
 |The chain is not too deep |The resulting `act` claim would hold more than eight actors, a fixed limit that no policy can raise
 |Every actor so far is a client |Any level of the inbound `act` claim has no `client_id`, which is what admin delegation writes. A token delegated to a user is never a subject token of a further hop
 |The actor is new to the chain |The actor already appears in the inbound `act` claim, which is a delegation loop
@@ -789,9 +785,7 @@ A hop with no `may_act` claim to rely on, which is every hop after the first, is
 [[_controlling-delegation-with-a-client-policy]]
 ==== Controlling which clients may chain
 
-The *client-delegation* executor has a single option, *Allow chaining*, which is off unless switched on. When it is on, a token the client received by delegation can be exchanged again, passing the delegation on to a further client. When several policies match the same request, chaining is allowed only if every one of them allows it, so a permissive policy never overrides a restrictive one and the outcome does not depend on the order the policies are evaluated in.
-
-Nothing else about a chain is configurable: it never holds more than eight actors, an actor can never take part twice, and the first hop always needs a delegation the user consented to. Whether a client may delegate at all remains a question for the `delegate` permission, and whether a token may carry a `may_act` claim at all is the job of the *may-act* executor.
+A chain never holds more than eight actors, an actor can never take part twice, and the first hop always needs a delegation the user consented to. Whether a client may delegate at all remains a question for the `delegate` permission, and whether a token may carry a `may_act` claim at all is the job of the *may-act* executor.
 
 The delegated token is issued with the scopes of the client performing the exchange, so each hop can narrow what the next one receives.
 The *downscope-assertion-grant-enforcer* executor can reject requests for scopes absent from the subject token, but it can also reject a valid downstream audience when *Full scope allowed* is off.

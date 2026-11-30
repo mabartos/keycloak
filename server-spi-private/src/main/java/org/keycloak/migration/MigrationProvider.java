@@ -117,6 +117,8 @@ public interface MigrationProvider extends Provider {
      */
     ClientScopeModel addOIDCClientDelegationClientScope(RealmModel realm);
 
+    ClientScopeModel addOIDCDelegationAllowChainingClientScope(RealmModel realm);
+
     /**
      * Add the built-in {@code kc-admin-api} client scope or return it if it already exists.
      *

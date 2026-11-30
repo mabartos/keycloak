@@ -25,11 +25,13 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import org.keycloak.common.Profile;
 import org.keycloak.models.AuthenticatedClientSessionModel;
 import org.keycloak.models.ClientModel;
 import org.keycloak.models.ClientScopeModel;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.UserModel;
+import org.keycloak.protocol.oidc.OIDCLoginProtocolFactory;
 import org.keycloak.protocol.oidc.TokenManager;
 import org.keycloak.protocol.oidc.rar.AuthorizationRequestParserProvider;
 import org.keycloak.protocol.oidc.rar.model.IntermediaryScopeRepresentation;
@@ -97,6 +99,18 @@ public class ClientScopeAuthorizationRequestParser implements AuthorizationReque
                     .filter(Optional::isPresent)
                     .map(Optional::get)
                     .collect(Collectors.toSet());
+        }
+
+        if (Profile.isFeatureEnabled(Profile.Feature.TOKEN_EXCHANGE_DELEGATION)) {
+            String chainingScope = OIDCLoginProtocolFactory.DELEGATION_ALLOW_CHAINING_SCOPE;
+            clientScopeModelSet.removeIf(scope -> chainingScope.equals(scope.getScope().getName()));
+            long actors = intermediaryScopeRepresentations.stream()
+                    .filter(scope -> OIDCLoginProtocolFactory.CLIENT_DELEGATION_SCOPE.equals(scope.getScope().getName())
+                            && scope.getParameter() != null)
+                    .count();
+            if (actors != 1) {
+                intermediaryScopeRepresentations.removeIf(scope -> chainingScope.equals(scope.getScope().getName()));
+            }
         }
 
         // merge both sets, avoiding duplicates

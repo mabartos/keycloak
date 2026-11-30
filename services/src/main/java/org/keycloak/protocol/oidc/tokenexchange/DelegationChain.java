@@ -10,6 +10,8 @@ import java.util.Map;
  */
 public final class DelegationChain {
 
+    public static final String CHAINING_ALLOWED_CLAIM = "kc_delegation_chaining";
+
     /**
      * Hard limit on the number of actors in the "act" claim of a delegated token. Not configurable, so every hop
      * applies the same bound no matter which client performs it.

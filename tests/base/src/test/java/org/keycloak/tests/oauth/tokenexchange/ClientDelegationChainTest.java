@@ -1,5 +1,6 @@
 package org.keycloak.tests.oauth.tokenexchange;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -7,8 +8,10 @@ import java.util.Set;
 import java.util.function.Consumer;
 
 import jakarta.ws.rs.NotFoundException;
+import jakarta.ws.rs.core.Response;
 
 import org.keycloak.OAuthErrorException;
+import org.keycloak.admin.client.CreatedResponseUtil;
 import org.keycloak.admin.client.resource.ClientResource;
 import org.keycloak.authorization.fgap.AdminPermissionsSchema;
 import org.keycloak.common.Profile;
@@ -34,8 +37,6 @@ import org.keycloak.representations.idm.authorization.ClientPolicyRepresentation
 import org.keycloak.representations.idm.authorization.ScopePermissionRepresentation;
 import org.keycloak.representations.idm.authorization.UserPolicyRepresentation;
 import org.keycloak.services.clientpolicy.condition.AnyClientConditionFactory;
-import org.keycloak.services.clientpolicy.executor.ClientDelegationExecutor;
-import org.keycloak.services.clientpolicy.executor.ClientDelegationExecutorFactory;
 import org.keycloak.services.clientpolicy.executor.DownscopeAssertionGrantEnforcerExecutorFactory;
 import org.keycloak.services.clientpolicy.executor.RejectMayActClaimExecutorFactory;
 import org.keycloak.testframework.annotations.InjectClient;
@@ -79,10 +80,11 @@ import static org.keycloak.representations.IDToken.MAY_ACT;
 import static org.keycloak.representations.JsonWebToken.SUBJECT;
 import static org.keycloak.tests.oauth.tokenexchange.DelegationAssertions.assertMayActNotPresent;
 import static org.keycloak.tests.oauth.tokenexchange.DelegationAssertions.assertScopeContains;
+import static org.keycloak.tests.oauth.tokenexchange.DelegationAssertions.assertScopeNotContains;
 
 /**
  * Tests multi-hop token exchange delegation, where a delegated token is exchanged again by the next client in the
- * chain, and the "client-delegation" client policy executor that decides whether a chain may continue at all.
+ * chain, and the user consent required to continue it.
  */
 @KeycloakIntegrationTest(config = ClientDelegationChainTest.ServerConfig.class)
 public class ClientDelegationChainTest {
@@ -102,6 +104,9 @@ public class ClientDelegationChainTest {
 
     static final String AGENT_DELEGATION_SCOPE = OIDCLoginProtocolFactory.CLIENT_DELEGATION_SCOPE
             + ClientScopeModel.VALUE_SEPARATOR + AGENT_CLIENT_ID;
+
+    static final String CHAINING_SCOPE = OIDCLoginProtocolFactory.DELEGATION_ALLOW_CHAINING_SCOPE;
+    static final String AGENT_CHAINING_SCOPES = AGENT_DELEGATION_SCOPE + " " + CHAINING_SCOPE;
 
     // the role that makes a client reachable, held by the user and put into the scope of whoever may target it
     static final String TARGET_ROLE = "delegation-target";
@@ -153,10 +158,14 @@ public class ClientDelegationChainTest {
 
     @Test
     public void threeHopChain() {
-        addChainPolicy(chainingEnabled());
-
-        AccessTokenResponse loginRes = login(AGENT_DELEGATION_SCOPE);
+        AccessTokenResponse loginRes = login(AGENT_CHAINING_SCOPES, grants -> {
+            Assertions.assertTrue(grants.contains("Allow agent-app to act on your behalf?"));
+            Assertions.assertTrue(grants.contains("Allow approved services to pass your access onward?"));
+        });
         assertScopeContains(loginRes.getScope(), AGENT_DELEGATION_SCOPE);
+        assertScopeContains(loginRes.getScope(), CHAINING_SCOPE);
+        Assertions.assertEquals(Boolean.TRUE,
+                oauth.verifyToken(loginRes.getAccessToken()).getOtherClaims().get(DelegationChain.CHAINING_ALLOWED_CLAIM));
 
         // hop 1 is authorized by the "may_act" claim the user consented to
         AccessTokenResponse hop1 = assertExchangeSucceeds(AGENT_CLIENT_ID, AGENT_CLIENT_SECRET, loginRes.getAccessToken(), MCP_CLIENT_ID, 1, null);
@@ -183,20 +192,46 @@ public class ClientDelegationChainTest {
 
     @Test
     public void maxChainDepthEnforced() {
-        addChainPolicy(chainingEnabled());
-        // the login token arrives with a chain one actor short of the limit, as no actor may take part twice
-        addHardcodedMapper(SUBJECT_CLIENT_ID, forgedActChainMapper(DelegationChain.MAX_CHAIN_DEPTH - 1));
+        // Add distinct actors so the chain can reach the depth limit without repeating any.
+        ClientResource adminPerms = AdminApiUtil.findClientByClientId(realm.admin(), Constants.ADMIN_PERMISSIONS_CLIENT_ID);
+        var clientPolicies = adminPerms.authorization().policies().client();
+        ClientPolicyRepresentation clientPolicy = clientPolicies.findByName("Delegation Chain Client Policy");
+        List<String> intermediateClients = new ArrayList<>();
+        ClientResource previous = agentApp.admin();
+        for (int i = 1; i <= DelegationChain.MAX_CHAIN_DEPTH - 2; i++) {
+            String clientId = "depth-app-" + i;
+            ClientResource intermediate = createChainClient(clientId);
+            RoleRepresentation role = new RoleRepresentation();
+            role.setName(TARGET_ROLE);
+            intermediate.roles().create(role);
+            RoleRepresentation targetRole = intermediate.roles().get(TARGET_ROLE).toRepresentation();
+            String targetId = intermediate.toRepresentation().getId();
+            previous.getScopeMappings().clientLevel(targetId).add(List.of(targetRole));
+            realm.admin().users().get(userId(USERNAME)).roles().clientLevel(targetId).add(List.of(targetRole));
+            clientPolicy.addClient(targetId);
+            intermediateClients.add(clientId);
+            previous = intermediate;
+        }
+        allowTarget(previous.toRepresentation().getId(), mcpApp);
+        clientPolicies.findById(clientPolicy.getId()).update(clientPolicy);
 
-        AccessTokenResponse loginRes = login(null);
-
-        // agent-app is the last actor that still fits
-        String actorToken = clientCredentialsToken(AGENT_CLIENT_ID, AGENT_CLIENT_SECRET);
-        AccessTokenResponse hop = exchange(AGENT_CLIENT_ID, AGENT_CLIENT_SECRET, loginRes.getAccessToken(), actorToken, MCP_CLIENT_ID);
-        Assertions.assertTrue(hop.isSuccess(), hop.getError() + " - " + hop.getErrorDescription());
-        events.poll();
+        AccessTokenResponse loginRes = login(AGENT_CHAINING_SCOPES);
+        String firstIntermediate = intermediateClients.get(0);
+        AccessTokenResponse hop = assertExchangeSucceeds(AGENT_CLIENT_ID, AGENT_CLIENT_SECRET,
+                loginRes.getAccessToken(), firstIntermediate, 1, null);
+        String chain = AGENT_CLIENT_ID;
+        for (int i = 0; i < intermediateClients.size(); i++) {
+            String clientId = intermediateClients.get(i);
+            String next = i + 1 < intermediateClients.size() ? intermediateClients.get(i + 1) : MCP_CLIENT_ID;
+            chain += "," + clientId;
+            hop = assertExchangeSucceeds(clientId, AGENT_CLIENT_SECRET, hop.getAccessToken(), next, i + 2, chain);
+        }
+        // mcp-app is the last actor that still fits.
+        hop = assertExchangeSucceeds(MCP_CLIENT_ID, MCP_CLIENT_SECRET, hop.getAccessToken(), DOWNSTREAM_CLIENT_ID,
+                DelegationChain.MAX_CHAIN_DEPTH, chain + "," + MCP_CLIENT_ID);
         Assertions.assertEquals(DelegationChain.MAX_CHAIN_DEPTH, actorCount(oauth.verifyToken(hop.getAccessToken())));
 
-        assertExchangeRejected(MCP_CLIENT_ID, MCP_CLIENT_SECRET, hop.getAccessToken(),
+        assertExchangeRejected(DOWNSTREAM_CLIENT_ID, DOWNSTREAM_CLIENT_SECRET, hop.getAccessToken(),
                 "Delegation chain depth " + (DelegationChain.MAX_CHAIN_DEPTH + 1)
                         + " exceeds the maximum of " + DelegationChain.MAX_CHAIN_DEPTH);
 
@@ -204,23 +239,39 @@ public class ClientDelegationChainTest {
     }
 
     @Test
-    public void chainingDisabledByDefault() {
-        AccessTokenResponse loginRes = login(AGENT_DELEGATION_SCOPE);
+    public void directDelegationCannotBeChained() {
+        ProtocolMapperRepresentation mapper = hardcodedClaimMapper("chaining-claim", DelegationChain.CHAINING_ALLOWED_CLAIM);
+        mapper.getConfig().put(HardcodedClaim.CLAIM_VALUE, "true");
+        mapper.getConfig().put(OIDCAttributeMapperHelper.JSON_TYPE, "boolean");
+        addHardcodedMapper(SUBJECT_CLIENT_ID, mapper);
+        addHardcodedMapper(AGENT_CLIENT_ID, mapper);
 
-        // a single delegation hop works with no policy at all
+        AccessTokenResponse loginRes = login(AGENT_DELEGATION_SCOPE, grants -> {
+            Assertions.assertTrue(grants.contains("Allow agent-app to act on your behalf?"));
+            Assertions.assertFalse(grants.contains("Allow approved services to pass your access onward?"));
+        });
+        assertScopeNotContains(loginRes.getScope(), CHAINING_SCOPE);
+        Assertions.assertFalse(oauth.verifyToken(loginRes.getAccessToken()).getOtherClaims().containsKey(DelegationChain.CHAINING_ALLOWED_CLAIM));
+
+        // A single delegation hop works without chaining consent.
         AccessTokenResponse hop1 = assertExchangeSucceeds(AGENT_CLIENT_ID, AGENT_CLIENT_SECRET, loginRes.getAccessToken(), 1, null);
+        Assertions.assertFalse(oauth.verifyToken(hop1.getAccessToken()).getOtherClaims().containsKey(DelegationChain.CHAINING_ALLOWED_CLAIM));
 
         assertExchangeRejected(MCP_CLIENT_ID, MCP_CLIENT_SECRET, hop1.getAccessToken(),
-                "Chaining an already delegated token is not allowed");
+                "The user did not consent to chaining this delegation");
 
         logout(loginRes.getRefreshToken());
     }
 
     @Test
-    public void actorRepetitionRejected() {
-        addChainPolicy(chainingEnabled());
+    public void chainingScopeRequiresClientDelegation() {
+        oauth.client(SUBJECT_CLIENT_ID, SUBJECT_CLIENT_SECRET).scope(CHAINING_SCOPE).openLoginForm();
+        Assertions.assertEquals(OAuthErrorException.INVALID_SCOPE, oauth.parseLoginResponse().getError());
+    }
 
-        AccessTokenResponse loginRes = login(AGENT_DELEGATION_SCOPE);
+    @Test
+    public void actorRepetitionRejected() {
+        AccessTokenResponse loginRes = login(AGENT_CHAINING_SCOPES);
 
         AccessTokenResponse hop1 = assertExchangeSucceeds(AGENT_CLIENT_ID, AGENT_CLIENT_SECRET, loginRes.getAccessToken(), MCP_CLIENT_ID, 1, null);
         AccessTokenResponse hop2 = assertExchangeSucceeds(MCP_CLIENT_ID, MCP_CLIENT_SECRET, hop1.getAccessToken(), AGENT_CLIENT_ID, 2, AGENT_MCP_CHAIN);
@@ -236,7 +287,6 @@ public class ClientDelegationChainTest {
     public void actorRepetitionRejectedWithPairwiseSubject() {
         mcpApp.updateWithCleanup(c -> c.redirectUris("https://localhost/pairwise-callback")
                 .protocolMappers(SHA256PairwiseSubMapper.createPairwiseMapper(null, "pairwise-test-salt")));
-        addChainPolicy(chainingEnabled());
         allowTarget(downstreamApp.getId(), mcpApp);
 
         String actorToken = clientCredentialsToken(MCP_CLIENT_ID, MCP_CLIENT_SECRET);
@@ -244,7 +294,7 @@ public class ClientDelegationChainTest {
         Assertions.assertNotNull(actorTokenSubject);
         Assertions.assertNotEquals(serviceAccountId(MCP_CLIENT_ID), actorTokenSubject);
 
-        AccessTokenResponse loginRes = login(AGENT_DELEGATION_SCOPE);
+        AccessTokenResponse loginRes = login(AGENT_CHAINING_SCOPES);
         AccessTokenResponse hop1 = assertExchangeSucceeds(AGENT_CLIENT_ID, AGENT_CLIENT_SECRET, loginRes.getAccessToken(), MCP_CLIENT_ID, 1, null);
         AccessTokenResponse hop2 = assertExchangeSucceeds(MCP_CLIENT_ID, MCP_CLIENT_SECRET, hop1.getAccessToken(), DOWNSTREAM_CLIENT_ID, 2, AGENT_MCP_CHAIN);
         Assertions.assertEquals(actorTokenSubject, actClaim(oauth.verifyToken(hop2.getAccessToken())).get(SUBJECT));
@@ -258,9 +308,7 @@ public class ClientDelegationChainTest {
 
     @Test
     public void delegatePermissionRevokedMidChain() {
-        addChainPolicy(chainingEnabled());
-
-        AccessTokenResponse loginRes = login(AGENT_DELEGATION_SCOPE);
+        AccessTokenResponse loginRes = login(AGENT_CHAINING_SCOPES);
 
         AccessTokenResponse hop1 = assertExchangeSucceeds(AGENT_CLIENT_ID, AGENT_CLIENT_SECRET, loginRes.getAccessToken(), MCP_CLIENT_ID, 1, null);
 
@@ -288,9 +336,7 @@ public class ClientDelegationChainTest {
 
     @Test
     public void humanActorCannotContinueChain() {
-        addChainPolicy(chainingEnabled());
-
-        AccessTokenResponse loginRes = login(AGENT_DELEGATION_SCOPE);
+        AccessTokenResponse loginRes = login(AGENT_CHAINING_SCOPES);
 
         AccessTokenResponse hop1 = assertExchangeSucceeds(AGENT_CLIENT_ID, AGENT_CLIENT_SECRET, loginRes.getAccessToken(), MCP_CLIENT_ID, 1, null);
 
@@ -303,8 +349,6 @@ public class ClientDelegationChainTest {
 
     @Test
     public void adminDelegationTokenCannotSeedChain() {
-        addChainPolicy(chainingEnabled());
-
         String otherUserId = AdminApiUtil.findUserByUsername(realm.admin(), OTHER_USERNAME).getId();
 
         String scope = OIDCLoginProtocolFactory.USER_DELEGATION_SCOPE + ClientScopeModel.VALUE_SEPARATOR + OTHER_USERNAME;
@@ -328,9 +372,7 @@ public class ClientDelegationChainTest {
 
     @Test
     public void actorTokenOfAnotherClientRejected() {
-        addChainPolicy(chainingEnabled());
-
-        AccessTokenResponse loginRes = login(AGENT_DELEGATION_SCOPE);
+        AccessTokenResponse loginRes = login(AGENT_CHAINING_SCOPES);
 
         AccessTokenResponse hop1 = assertExchangeSucceeds(AGENT_CLIENT_ID, AGENT_CLIENT_SECRET, loginRes.getAccessToken(), MCP_CLIENT_ID, 1, null);
 
@@ -344,13 +386,11 @@ public class ClientDelegationChainTest {
 
     @Test
     public void actorTokenOfForeignServiceAccountRejected() {
-        addChainPolicy(chainingEnabled());
-
         // mcp-app has to sit in the audience of downstream-app's own token to be able to exchange it
         allowTarget(downstreamApp.getId(), mcpApp);
         grantTargetRole(serviceAccountId(DOWNSTREAM_CLIENT_ID), mcpApp);
 
-        AccessTokenResponse loginRes = login(AGENT_DELEGATION_SCOPE);
+        AccessTokenResponse loginRes = login(AGENT_CHAINING_SCOPES);
 
         AccessTokenResponse hop1 = assertExchangeSucceeds(AGENT_CLIENT_ID, AGENT_CLIENT_SECRET, loginRes.getAccessToken(), MCP_CLIENT_ID, 1, null);
 
@@ -385,16 +425,15 @@ public class ClientDelegationChainTest {
     }
 
     @Test
-    public void mayActAndChainExecutorsCombined() {
+    public void chainingWithMayActExecutor() {
         realm.updateWithCleanup(r -> r
                 .clientProfile(ClientProfileBuilder.create().name("delegation")
                         .executor(RejectMayActClaimExecutorFactory.PROVIDER_ID, null)
-                        .executor(ClientDelegationExecutorFactory.PROVIDER_ID, chainingEnabled())
                         .build())
                 .clientPolicy(ClientPolicyBuilder.create().name("delegation-policy")
                         .condition(AnyClientConditionFactory.PROVIDER_ID, null).profile("delegation").build()));
 
-        AccessTokenResponse loginRes = login(AGENT_DELEGATION_SCOPE);
+        AccessTokenResponse loginRes = login(AGENT_CHAINING_SCOPES);
         assertScopeContains(loginRes.getScope(), AGENT_DELEGATION_SCOPE);
 
         AccessTokenResponse hop1 = assertExchangeSucceeds(AGENT_CLIENT_ID, AGENT_CLIENT_SECRET, loginRes.getAccessToken(), MCP_CLIENT_ID, 1, null);
@@ -406,11 +445,10 @@ public class ClientDelegationChainTest {
 
     @Test
     public void mayActStrippedFromDelegatedToken() {
-        addChainPolicy(chainingEnabled());
         // a hardcoded mapper is how a may_act claim reaches a token without going through the delegation scope
         addHardcodedMapper(MCP_CLIENT_ID, hardcodedClaimMapper(HARDCODED_MAY_ACT_MAPPER, MAY_ACT + "." + SUBJECT));
 
-        AccessTokenResponse loginRes = login(AGENT_DELEGATION_SCOPE);
+        AccessTokenResponse loginRes = login(AGENT_CHAINING_SCOPES);
         AccessTokenResponse hop1 = assertExchangeSucceeds(AGENT_CLIENT_ID, AGENT_CLIENT_SECRET, loginRes.getAccessToken(), MCP_CLIENT_ID, 1, null);
 
         // the mapper really writes the claim for mcp-app, so the delegated token below had one to drop
@@ -447,9 +485,7 @@ public class ClientDelegationChainTest {
 
     @Test
     public void hopOutsideTokenAudienceRejected() {
-        addChainPolicy(chainingEnabled());
-
-        AccessTokenResponse loginRes = login(AGENT_DELEGATION_SCOPE);
+        AccessTokenResponse loginRes = login(AGENT_CHAINING_SCOPES);
 
         // agent-app only has the role of mcp-app in its scope, so downstream-app never makes it into the token
         AccessTokenResponse hop1 = assertExchangeSucceeds(AGENT_CLIENT_ID, AGENT_CLIENT_SECRET, loginRes.getAccessToken(), 1, null);
@@ -473,64 +509,16 @@ public class ClientDelegationChainTest {
     }
 
     @Test
-    public void mostRestrictivePolicyWins() {
-        realm.updateWithCleanup(r -> r
-                .clientProfile(ClientProfileBuilder.create().name("chain")
-                        .executor(ClientDelegationExecutorFactory.PROVIDER_ID, chainingEnabled()).build())
-                .clientProfile(ClientProfileBuilder.create().name("no-chain")
-                        .executor(ClientDelegationExecutorFactory.PROVIDER_ID, config(c -> c.setAllowChaining(false))).build())
-                .clientPolicy(ClientPolicyBuilder.create().name("chain-policy")
-                        .condition(AnyClientConditionFactory.PROVIDER_ID, null).profile("chain").build())
-                .clientPolicy(ClientPolicyBuilder.create().name("no-chain-policy")
-                        .condition(AnyClientConditionFactory.PROVIDER_ID, null).profile("no-chain").build()));
-
-        AccessTokenResponse loginRes = login(AGENT_DELEGATION_SCOPE);
-
-        // the first hop is not chaining, so neither policy has anything to say about it
-        AccessTokenResponse hop1 = assertExchangeSucceeds(AGENT_CLIENT_ID, AGENT_CLIENT_SECRET, loginRes.getAccessToken(), MCP_CLIENT_ID, 1, null);
-
-        // one policy allows chaining and the other denies it, so the denial wins whichever order they run in
-        assertExchangeRejected(MCP_CLIENT_ID, MCP_CLIENT_SECRET, hop1.getAccessToken(),
-                "Chaining an already delegated token is not allowed");
-
-        logout(loginRes.getRefreshToken());
-    }
-
-    @Test
-    public void emptyExecutorConfigPlusPolicyWithAllowChainingTrueMustStillReject() {
-        realm.updateWithCleanup(r -> r
-                .clientProfile(ClientProfileBuilder.create().name("no-config")
-                        .executor(ClientDelegationExecutorFactory.PROVIDER_ID, new ClientDelegationExecutor.Configuration()).build())
-                .clientProfile(ClientProfileBuilder.create().name("allow-chain")
-                        .executor(ClientDelegationExecutorFactory.PROVIDER_ID, chainingEnabled()).build())
-                .clientPolicy(ClientPolicyBuilder.create().name("no-config-policy")
-                        .condition(AnyClientConditionFactory.PROVIDER_ID, null).profile("no-config").build())
-                .clientPolicy(ClientPolicyBuilder.create().name("allow-chain-policy")
-                        .condition(AnyClientConditionFactory.PROVIDER_ID, null).profile("allow-chain").build()));
-
-        AccessTokenResponse loginRes = login(AGENT_DELEGATION_SCOPE);
-
-        // the first hop is not chaining, so neither policy has anything to say about it
-        AccessTokenResponse hop1 = assertExchangeSucceeds(AGENT_CLIENT_ID, AGENT_CLIENT_SECRET, loginRes.getAccessToken(), MCP_CLIENT_ID, 1, null);
-
-        // one policy has empty config (defaults to false) and the other allows chaining, so the restrictive one wins
-        assertExchangeRejected(MCP_CLIENT_ID, MCP_CLIENT_SECRET, hop1.getAccessToken(),
-                "Chaining an already delegated token is not allowed");
-
-        logout(loginRes.getRefreshToken());
-    }
-
-    @Test
-    public void plainExchangeUnaffectedByChainPolicy() {
-        addChainPolicy(chainingEnabled());
-
+    public void plainExchangeDoesNotGrantChaining() {
         AccessTokenResponse loginRes = login(null);
 
-        // no actor_token, so this is an ordinary exchange and the delegation executor never fires
+        // without an actor_token, this is an ordinary exchange
         AccessTokenResponse res = oauth.client(AGENT_CLIENT_ID, AGENT_CLIENT_SECRET).scope(null)
                 .tokenExchangeRequest(loginRes.getAccessToken()).send();
         Assertions.assertTrue(res.isSuccess(), res.getError() + " - " + res.getErrorDescription());
-        Assertions.assertNull(oauth.verifyToken(res.getAccessToken()).getOtherClaims().get(ACT));
+        AccessToken token = oauth.verifyToken(res.getAccessToken());
+        Assertions.assertNull(token.getOtherClaims().get(ACT));
+        Assertions.assertNull(token.getOtherClaims().get(DelegationChain.CHAINING_ALLOWED_CLAIM));
 
         EventAssertion.assertSuccess(events.poll())
                 .type(EventType.TOKEN_EXCHANGE)
@@ -546,12 +534,11 @@ public class ClientDelegationChainTest {
     public void downscopeEnforcerStopsScopeEscalationMidChain() {
         realm.updateWithCleanup(r -> r
                 .clientProfile(ClientProfileBuilder.create().name("chain")
-                        .executor(ClientDelegationExecutorFactory.PROVIDER_ID, chainingEnabled())
                         .executor(DownscopeAssertionGrantEnforcerExecutorFactory.PROVIDER_ID, null).build())
                 .clientPolicy(ClientPolicyBuilder.create().name("chain-policy")
                         .condition(AnyClientConditionFactory.PROVIDER_ID, null).profile("chain").build()));
 
-        AccessTokenResponse loginRes = login(AGENT_DELEGATION_SCOPE);
+        AccessTokenResponse loginRes = login(AGENT_CHAINING_SCOPES);
 
         // agent-app has no "email" scope, so the token it passes on carries none
         AccessTokenResponse hop1 = assertExchangeSucceeds(AGENT_CLIENT_ID, AGENT_CLIENT_SECRET, loginRes.getAccessToken(), MCP_CLIENT_ID, 1, null);
@@ -577,19 +564,6 @@ public class ClientDelegationChainTest {
     }
 
     // ===== Chain helpers =====
-
-    private static ClientDelegationExecutor.Configuration config(Consumer<ClientDelegationExecutor.Configuration> customizer) {
-        ClientDelegationExecutor.Configuration configuration = new ClientDelegationExecutor.Configuration();
-        customizer.accept(configuration);
-        return configuration;
-    }
-
-    /**
-     * Chaining is off unless a policy turns it on, so every test that goes past the first hop needs this.
-     */
-    private static ClientDelegationExecutor.Configuration chainingEnabled() {
-        return config(c -> c.setAllowChaining(true));
-    }
 
     private AccessTokenResponse exchange(String clientId, String clientSecret, String subjectToken, String actorToken, String... audience) {
         return oauth.client(clientId, clientSecret).scope(null)
@@ -650,10 +624,15 @@ public class ClientDelegationChainTest {
     // ===== Login / token helpers =====
 
     private AccessTokenResponse login(String scope) {
+        return login(scope, grants -> {});
+    }
+
+    private AccessTokenResponse login(String scope, Consumer<List<String>> verifyGrants) {
         oauth.client(SUBJECT_CLIENT_ID, SUBJECT_CLIENT_SECRET);
         oauth.scope(scope).openLoginForm();
         oauth.fillLoginForm(USERNAME, PASSWORD);
         grantPage.assertCurrent();
+        verifyGrants.accept(grantPage.getDisplayedGrants());
         grantPage.accept();
 
         EventAssertion.assertSuccess(events.poll()).type(EventType.LOGIN).clientId(SUBJECT_CLIENT_ID);
@@ -687,14 +666,6 @@ public class ClientDelegationChainTest {
 
     // ===== Setup helpers =====
 
-    private void addChainPolicy(ClientDelegationExecutor.Configuration configuration) {
-        realm.updateWithCleanup(r -> r
-                .clientProfile(ClientProfileBuilder.create().name("chain")
-                        .executor(ClientDelegationExecutorFactory.PROVIDER_ID, configuration).build())
-                .clientPolicy(ClientPolicyBuilder.create().name("chain-policy")
-                        .condition(AnyClientConditionFactory.PROVIDER_ID, null).profile("chain").build()));
-    }
-
     private void addHardcodedMapper(String clientId, ProtocolMapperRepresentation mapper) {
         AdminApiUtil.findClientByClientId(realm.admin(), clientId).getProtocolMappers().createMapper(List.of(mapper));
         realm.cleanup().add(r -> {
@@ -719,6 +690,18 @@ public class ClientDelegationChainTest {
         AggregatePolicyRepresentation actors = PermissionTestUtils.createAggregatePolicy(realm, adminPerms,
                 "Delegation Chain Actors", clientPolicy, userPolicy);
         addDelegatePermission(adminPerms, actors);
+    }
+
+    private ClientResource createChainClient(String clientId) {
+        ClientBuilder client = ClientBuilder.create().clientId(clientId).secret(AGENT_CLIENT_SECRET)
+                .serviceAccountsEnabled(true).fullScopeEnabled(false)
+                .defaultClientScopes("basic", "profile", "roles")
+                .attribute(OIDCConfigAttributes.STANDARD_TOKEN_EXCHANGE_ENABLED, Boolean.TRUE.toString());
+        try (Response response = realm.admin().clients().create(client.build())) {
+            String id = CreatedResponseUtil.getCreatedId(response);
+            realm.cleanup().add(r -> r.clients().get(id).remove());
+            return realm.admin().clients().get(id);
+        }
     }
 
     private void addDelegatePermission(ClientResource adminPerms, AbstractPolicyRepresentation policy) {
@@ -853,32 +836,6 @@ public class ClientDelegationChainTest {
         config.put(OIDCAttributeMapperHelper.TOKEN_CLAIM_NAME, claimName);
         config.put(HardcodedClaim.CLAIM_VALUE, "hardcoded-actor");
         config.put(OIDCAttributeMapperHelper.JSON_TYPE, "String");
-        config.put(OIDCAttributeMapperHelper.INCLUDE_IN_ACCESS_TOKEN, Boolean.TRUE.toString());
-        mapper.setConfig(config);
-        return mapper;
-    }
-
-    /**
-     * A forged "act" chain of the requested length, which is how a token reaches the depth limit without taking
-     * the hops it would otherwise need, and with more actors than this realm has clients.
-     */
-    static ProtocolMapperRepresentation forgedActChainMapper(int actors) {
-        // the innermost actor is the oldest one, so the chain is built from the inside out
-        String chain = null;
-        for (int i = 1; i <= actors; i++) {
-            chain = "{\"" + SUBJECT + "\":\"forged-actor-" + i + "\",\"" + CLIENT_ID + "\":\"forged-client-" + i + "\""
-                    + (chain == null ? "" : ",\"" + ACT + "\":" + chain) + "}";
-        }
-
-        ProtocolMapperRepresentation mapper = new ProtocolMapperRepresentation();
-        mapper.setName(HARDCODED_ACT_MAPPER);
-        mapper.setProtocol(OIDCLoginProtocol.LOGIN_PROTOCOL);
-        mapper.setProtocolMapper(HardcodedClaim.PROVIDER_ID);
-
-        Map<String, String> config = new HashMap<>();
-        config.put(OIDCAttributeMapperHelper.TOKEN_CLAIM_NAME, ACT);
-        config.put(HardcodedClaim.CLAIM_VALUE, chain);
-        config.put(OIDCAttributeMapperHelper.JSON_TYPE, "JSON");
         config.put(OIDCAttributeMapperHelper.INCLUDE_IN_ACCESS_TOKEN, Boolean.TRUE.toString());
         mapper.setConfig(config);
         return mapper;

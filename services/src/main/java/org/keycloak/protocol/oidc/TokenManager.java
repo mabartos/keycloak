@@ -110,6 +110,7 @@ import org.keycloak.protocol.oidc.scope.DefaultScopeType;
 import org.keycloak.protocol.oidc.scope.ParameterizedScopeTypeProvider;
 import org.keycloak.protocol.oidc.token.TokenPostProcessor;
 import org.keycloak.protocol.oidc.token.TokenPostProcessorContext;
+import org.keycloak.protocol.oidc.tokenexchange.DelegationChain;
 import org.keycloak.protocol.oidc.utils.OAuth2Code;
 import org.keycloak.protocol.oidc.utils.OIDCResponseType;
 import org.keycloak.rar.AuthorizationDetails;
@@ -524,7 +525,28 @@ public class TokenManager {
         AccessToken token = initToken(session, realm, client, user, userSession, clientSessionCtx, isOffline);
         token = transformAccessToken(session, token, userSession, clientSessionCtx);
         setActClaimFromImpersonator(token, userSession);
+        setDelegationChainingConsent(token, clientSessionCtx.getClientSession());
         return token;
+    }
+
+    private static void setDelegationChainingConsent(AccessToken token, AuthenticatedClientSessionModel clientSession) {
+        Map<String, Object> claims = token.getOtherClaims();
+        // Only token issuance and delegation exchange can mark a token as authorized for chaining.
+        claims.remove(DelegationChain.CHAINING_ALLOWED_CLAIM);
+        if (!Profile.isFeatureEnabled(Feature.TOKEN_EXCHANGE_DELEGATION) || claims.containsKey(IDToken.ACT)
+                || !(claims.get(IDToken.MAY_ACT) instanceof Map<?, ?> mayAct)
+                || !(mayAct.get(OAuth2Constants.CLIENT_ID) instanceof String actor)) {
+            return;
+        }
+
+        String actorScope = OIDCLoginProtocolFactory.CLIENT_DELEGATION_SCOPE + ClientScopeModel.VALUE_SEPARATOR + actor;
+        String chainingScope = OIDCLoginProtocolFactory.DELEGATION_ALLOW_CHAINING_SCOPE;
+        String scope = token.getScope();
+        String consent = clientSession.getNote(OIDCLoginProtocol.CONSENT_NOTE);
+        if (TokenUtil.hasScope(scope, actorScope) && TokenUtil.hasScope(scope, chainingScope)
+                && TokenUtil.hasScope(consent, actorScope) && TokenUtil.hasScope(consent, chainingScope)) {
+            claims.put(DelegationChain.CHAINING_ALLOWED_CLAIM, Boolean.TRUE);
+        }
     }
 
     public static ClientSessionContext attachAuthenticationSession(KeycloakSession session, UserSessionModel userSession, AuthenticationSessionModel authSession) {

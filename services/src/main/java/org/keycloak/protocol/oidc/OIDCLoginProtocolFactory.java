@@ -138,6 +138,7 @@ public class OIDCLoginProtocolFactory extends AbstractLoginProtocolFactory {
     public static final String BASIC_SCOPE = "basic";
     public static final String USER_DELEGATION_SCOPE = "delegation:user";
     public static final String CLIENT_DELEGATION_SCOPE = "delegation:client";
+    public static final String DELEGATION_ALLOW_CHAINING_SCOPE = "delegation:allow-chaining";
 
     public static final String PROFILE_SCOPE_CONSENT_TEXT = "${profileScopeConsentText}";
     public static final String EMAIL_SCOPE_CONSENT_TEXT = "${emailScopeConsentText}";
@@ -519,11 +520,12 @@ public class OIDCLoginProtocolFactory extends AbstractLoginProtocolFactory {
         }
 
         if (Profile.isFeatureEnabled(Profile.Feature.TOKEN_EXCHANGE_DELEGATION)) {
-            // FGAP guards delegation permission evaluation, so both scopes are optional by default for new realms
+            // FGAP guards delegation permission evaluation, so these scopes are optional by default for new realms
             ClientScopeModel userDelegationScope = addUserDelegationClientScope(newRealm);
             newRealm.addDefaultClientScope(userDelegationScope, false);
             ClientScopeModel clientDelegationScope = addClientDelegationClientScope(newRealm);
             newRealm.addDefaultClientScope(clientDelegationScope, false);
+            newRealm.addDefaultClientScope(addDelegationAllowChainingClientScope(newRealm), false);
         }
     }
 
@@ -733,6 +735,20 @@ public class OIDCLoginProtocolFactory extends AbstractLoginProtocolFactory {
         }
 
         return clientDelegationScope;
+    }
+
+    public ClientScopeModel addDelegationAllowChainingClientScope(RealmModel realm) {
+        ClientScopeModel scope = KeycloakModelUtils.getClientScopeByName(realm, DELEGATION_ALLOW_CHAINING_SCOPE);
+        if (scope == null) {
+            scope = realm.addClientScope(DELEGATION_ALLOW_CHAINING_SCOPE);
+            scope.setDescription("Allows services to continue a client delegation");
+            scope.setDisplayOnConsentScreen(true);
+            scope.setAttribute(ClientScopeModel.IS_ALWAYS_CONSENT, Boolean.TRUE.toString());
+            scope.setIncludeInTokenScope(true);
+            scope.setProtocol(getId());
+            scope.setConsentScreenText("${delegationAllowChainingScopeConsentText}");
+        }
+        return scope;
     }
 
     @Override

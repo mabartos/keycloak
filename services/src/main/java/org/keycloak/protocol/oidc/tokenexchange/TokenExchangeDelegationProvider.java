@@ -45,8 +45,6 @@ import org.keycloak.representations.IDToken;
 import org.keycloak.representations.JsonWebToken;
 import org.keycloak.services.CorsErrorResponseException;
 import org.keycloak.services.Urls;
-import org.keycloak.services.clientpolicy.ClientPolicyException;
-import org.keycloak.services.clientpolicy.context.TokenExchangeDelegationRequestContext;
 import org.keycloak.services.managers.AuthenticationManager;
 import org.keycloak.services.managers.UserSessionManager;
 import org.keycloak.services.resources.admin.fgap.AdminPermissionEvaluator;
@@ -60,6 +58,14 @@ public class TokenExchangeDelegationProvider extends StandardTokenExchangeProvid
 
     private AccessToken actorAccessToken;
     private AccessToken subjectAccessToken;
+    private boolean chainingAllowed;
+
+    private record DelegationContext(boolean clientDelegation, boolean mayActPresent, List<DelegationActor> priorActors) {
+
+        int chainDepth() {
+            return priorActors.size() + 1;
+        }
+    }
 
     @Override
     public boolean supports(TokenExchangeContext context) {
@@ -134,9 +140,11 @@ public class TokenExchangeDelegationProvider extends StandardTokenExchangeProvid
         }
 
         // validate the delegation itself, either against the "may_act" claim or as a continuation of an existing chain
-        TokenExchangeDelegationRequestContext delegationContext = createDelegationContext(isClientDelegation);
-        triggerDelegationRequestEvent(delegationContext);
+        DelegationContext delegationContext = createDelegationContext(isClientDelegation);
         validateDelegation(delegationContext, subjectUser, actorUser);
+        chainingAllowed = isAuthorizedForChaining()
+                && client.getId().equals(actorUser.getServiceAccountClientLink())
+                && client.getClientId().equals(actorAccessToken.getIssuedFor());
 
         // always create a transient session for delegation (no refresh token allowed)
         UserSessionModel tokenSession = new UserSessionManager(session).createUserSession(
@@ -163,48 +171,37 @@ public class TokenExchangeDelegationProvider extends StandardTokenExchangeProvid
         throw new CorsErrorResponseException(cors, OAuthErrorException.INVALID_REQUEST, "requested_token_type unsupported", Response.Status.BAD_REQUEST);
     }
 
-    private TokenExchangeDelegationRequestContext createDelegationContext(boolean isClientDelegation) {
+    private DelegationContext createDelegationContext(boolean isClientDelegation) {
         boolean mayActPresent = subjectAccessToken.getOtherClaims().containsKey(IDToken.MAY_ACT);
         // the "may_act" path keeps nesting the actor token's own chain, a chained request nests the subject token's one
         Object priorAct = mayActPresent
                 ? actorAccessToken.getOtherClaims().get(IDToken.ACT)
                 : subjectAccessToken.getOtherClaims().get(IDToken.ACT);
 
-        // an "act" verified against this realm's keys is one we issued, which holds while subject_issuer and
-        // requested_issuer are rejected for both standard and delegation exchange
-        return new TokenExchangeDelegationRequestContext(context, isClientDelegation, mayActPresent,
-                DelegationChain.actors(priorAct));
+        return new DelegationContext(isClientDelegation, mayActPresent, DelegationChain.actors(priorAct));
     }
 
-    private void triggerDelegationRequestEvent(TokenExchangeDelegationRequestContext delegationContext) {
-        try {
-            session.clientPolicy().triggerOnEvent(delegationContext);
-        } catch (ClientPolicyException cpe) {
-            event.detail(Details.REASON, Details.CLIENT_POLICY_ERROR);
-            event.detail(Details.CLIENT_POLICY_ERROR, cpe.getError());
-            event.detail(Details.CLIENT_POLICY_ERROR_DETAIL, cpe.getErrorDetail());
-            event.error(cpe.getError());
-            throw new CorsErrorResponseException(cors, cpe.getError(), cpe.getErrorDetail(), cpe.getErrorStatus());
-        }
+    private boolean isAuthorizedForChaining() {
+        return Boolean.TRUE.equals(subjectAccessToken.getOtherClaims().get(DelegationChain.CHAINING_ALLOWED_CLAIM));
     }
 
-    private void validateDelegation(TokenExchangeDelegationRequestContext delegationContext, UserModel subjectUser, UserModel actorUser) {
-        int depth = delegationContext.getChainDepth();
-        if (depth > 1 && !delegationContext.isChainingAllowed()) {
-            throw delegationRejected("Chaining an already delegated token is not allowed");
-        }
-
+    private void validateDelegation(DelegationContext delegationContext, UserModel subjectUser, UserModel actorUser) {
+        int depth = delegationContext.chainDepth();
         if (depth > DelegationChain.MAX_CHAIN_DEPTH) {
             throw delegationRejected("Delegation chain depth " + depth + " exceeds the maximum of " + DelegationChain.MAX_CHAIN_DEPTH);
         }
 
         validatePriorActors(delegationContext, actorUser);
 
+        if (depth > 1 && (delegationContext.mayActPresent() || !isAuthorizedForChaining())) {
+            throw delegationRejected("The user did not consent to chaining this delegation");
+        }
+
         if (subjectUser.getId().equals(actorUser.getId())) {
             throw delegationRejected("Actor and subject user cannot be the same user");
         }
 
-        if (delegationContext.isMayActPresent()) {
+        if (delegationContext.mayActPresent()) {
             validateMayAct(actorUser);
         } else {
             validateChainedDelegation(delegationContext, actorUser);
@@ -222,8 +219,8 @@ public class TokenExchangeDelegationProvider extends StandardTokenExchangeProvid
     /**
      * Checks the shape of a chain this hop inherits, which is the same whichever claim authorizes the hop itself.
      */
-    private void validatePriorActors(TokenExchangeDelegationRequestContext delegationContext, UserModel actorUser) {
-        List<DelegationActor> priorActors = delegationContext.getPriorActors();
+    private void validatePriorActors(DelegationContext delegationContext, UserModel actorUser) {
+        List<DelegationActor> priorActors = delegationContext.priorActors();
         if (priorActors.isEmpty()) {
             return;
         }
@@ -246,13 +243,13 @@ public class TokenExchangeDelegationProvider extends StandardTokenExchangeProvid
      * Authorizes a hop that has no "may_act" claim to rely on, which means the subject token has to be a delegated
      * token continuing a chain the user consented to when it started.
      */
-    private void validateChainedDelegation(TokenExchangeDelegationRequestContext delegationContext, UserModel actorUser) {
-        if (delegationContext.getChainDepth() == 1) {
+    private void validateChainedDelegation(DelegationContext delegationContext, UserModel actorUser) {
+        if (delegationContext.chainDepth() == 1) {
             throw delegationRejected("The subject_token carries no may_act claim, so the user did not consent to this delegation");
         }
 
         // a human actor here would be impersonation without the user ever consenting to it
-        if (!delegationContext.isClientDelegation()) {
+        if (!delegationContext.clientDelegation()) {
             throw delegationRejected("Only a service account actor can delegate without a may_act claim in the subject_token");
         }
 
@@ -282,13 +279,13 @@ public class TokenExchangeDelegationProvider extends StandardTokenExchangeProvid
         }
     }
 
-    private List<String> actorChain(TokenExchangeDelegationRequestContext delegationContext, UserModel actorUser) {
-        List<DelegationActor> priorActors = new ArrayList<>(delegationContext.getPriorActors());
+    private List<String> actorChain(DelegationContext delegationContext, UserModel actorUser) {
+        List<DelegationActor> priorActors = new ArrayList<>(delegationContext.priorActors());
         Collections.reverse(priorActors);
 
         List<String> actors = new ArrayList<>(priorActors.size() + 1);
         priorActors.forEach(actor -> actors.add(actor.getIdentifier()));
-        actors.add(delegationContext.isClientDelegation() ? actorAccessToken.getIssuedFor() : actorUser.getUsername());
+        actors.add(delegationContext.clientDelegation() ? actorAccessToken.getIssuedFor() : actorUser.getUsername());
         return actors;
     }
 
@@ -339,8 +336,14 @@ public class TokenExchangeDelegationProvider extends StandardTokenExchangeProvid
         super.checkRequestedAudiences(responseBuilder);
 
         // a delegated token records the chain in "act", a "may_act" alongside it would make the next hop ambiguous
-        responseBuilder.getAccessToken().getOtherClaims().remove(IDToken.MAY_ACT);
-        responseBuilder.getAccessToken().getOtherClaims().put(IDToken.ACT, buildActClaim());
+        Map<String, Object> claims = responseBuilder.getAccessToken().getOtherClaims();
+        claims.remove(IDToken.MAY_ACT);
+        claims.put(IDToken.ACT, buildActClaim());
+        if (chainingAllowed) {
+            claims.put(DelegationChain.CHAINING_ALLOWED_CLAIM, Boolean.TRUE);
+        } else {
+            claims.remove(DelegationChain.CHAINING_ALLOWED_CLAIM);
+        }
     }
 
     @SuppressWarnings("unchecked")
