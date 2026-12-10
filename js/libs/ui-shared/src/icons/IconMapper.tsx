@@ -9,19 +9,22 @@ import {
   InstagramIcon,
   LinkedinIcon,
   MicrosoftIcon,
+  OpenidIcon,
   OpenshiftIcon,
   PaypalIcon,
   StackOverflowIcon,
 } from "@patternfly/react-icons";
+import { KeycloakIcon, KubernetesIcon } from "./ProviderIcons";
 
 type IconMapperProps = {
+  isInline?: boolean;
   icon: string;
 };
 
-export const IconMapper = ({ icon }: IconMapperProps) => {
+export const IconMapper = ({ icon, isInline }: IconMapperProps) => {
   const SpecificIcon = getIcon(icon);
   return (
-    <Icon size="lg">
+    <Icon isInline={isInline} size={isInline ? undefined : "lg"}>
       <SpecificIcon alt={icon} />
     </Icon>
   );
@@ -29,6 +32,12 @@ export const IconMapper = ({ icon }: IconMapperProps) => {
 
 function getIcon(icon: string) {
   switch (icon) {
+    case "keycloak-oidc":
+      return KeycloakIcon;
+    case "oidc":
+      return OpenidIcon;
+    case "kubernetes":
+      return KubernetesIcon;
     case "github":
       return GithubIcon;
     case "facebook":
