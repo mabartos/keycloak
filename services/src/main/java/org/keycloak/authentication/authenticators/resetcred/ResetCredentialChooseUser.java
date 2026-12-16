@@ -28,6 +28,7 @@ import org.keycloak.authentication.AuthenticationFlowError;
 import org.keycloak.authentication.Authenticator;
 import org.keycloak.authentication.AuthenticatorFactory;
 import org.keycloak.authentication.authenticators.broker.AbstractIdpAuthenticator;
+import org.keycloak.authentication.authenticators.broker.util.PostBrokerLoginConstants;
 import org.keycloak.authentication.authenticators.browser.AbstractUsernameFormAuthenticator;
 import org.keycloak.authentication.authenticators.util.AuthenticatorUtils;
 import org.keycloak.events.Details;
@@ -140,8 +141,13 @@ public class ResetCredentialChooseUser implements Authenticator, AuthenticatorFa
                     .detail(Details.USERNAME, username)
                     .user(user).error(Errors.USER_DISABLED);
         } else {
-            context.getAuthenticationSession().setAuthNote(RESET_CREDENTIAL_USER_CHOSEN, "true");
+            // Post-broker login already selected the user before password reset.
+            boolean selectedByBroker = context.getUser() != null
+                    && context.getAuthenticationSession().getAuthNote(PostBrokerLoginConstants.PBL_BROKERED_IDENTITY_CONTEXT) != null;
             context.setUser(user);
+            if (!selectedByBroker) {
+                context.getAuthenticationSession().setAuthNote(RESET_CREDENTIAL_USER_CHOSEN, "true");
+            }
         }
 
         // An existing selection cannot be cleared, so continue in a fresh browser flow.

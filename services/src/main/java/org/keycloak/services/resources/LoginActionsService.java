@@ -953,6 +953,25 @@ public class LoginActionsService {
         AuthenticationProcessor processor = new AuthenticationProcessor() {
 
             @Override
+            public void resetFlow() {
+                if (!firstBrokerLogin) {
+                    super.resetFlow();
+                    return;
+                }
+
+                // Keep the invitation and selected organization when account linking restarts.
+                String organizationId = authSession.getAuthNote(OrganizationModel.ORGANIZATION_ATTRIBUTE);
+                String invitationToken = authSession.getAuthNote(Organizations.INVITATION_TOKEN_NOTE);
+                super.resetFlow();
+                if (organizationId != null) {
+                    authSession.setAuthNote(OrganizationModel.ORGANIZATION_ATTRIBUTE, organizationId);
+                }
+                if (invitationToken != null) {
+                    authSession.setAuthNote(Organizations.INVITATION_TOKEN_NOTE, invitationToken);
+                }
+            }
+
+            @Override
             public Response authenticateOnly() throws AuthenticationFlowException {
                 Response challenge = super.authenticateOnly();
                 if (challenge != null) {
